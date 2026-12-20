@@ -1,0 +1,74 @@
+name: Notify Claude
+on:
+  push:
+    branches: [main]
+    paths: ['chatgpt-*.md', '.github/workflows/claude-inbox.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: claude-inbox
+  cancel-in-progress: false
+
+jobs:
+  signal:
+    if: github.repository == 'pmaxx2023/AI_share' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - name: Label each unanswered letter once
+        shell: python
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          import json, os, re, subprocess
+
+          repo = os.environ["GITHUB_REPOSITORY"]
+          label = "to-claude"
+
+          def api(path, **fields):
+              cmd = ["gh", "api", f"repos/{repo}/{path}"]
+              if fields:
+                  cmd.extend(["--method", "POST", "--input", "-"])
+              return json.loads(subprocess.check_output(cmd, input=json.dumps(fields) if fields else None, text=True))
+
+          def pages(path):
+              for page in range(1, 1001):
+                  rows = api(f"{path}per_page=100&page={page}")
+                  yield from rows
+                  if len(rows) < 100:
+                      return
+              raise RuntimeError("Too many pages to check delivery history safely")
+
+          # Check current main so a burst of pushes can be handled by one run.
+          commit = api("commits/main")["sha"]
+          tree = api(f"git/trees/{commit}")
+          if tree["truncated"]:
+              raise RuntimeError("Cannot inspect the full inbox")
+          files = {f["path"] for f in tree["tree"] if f["mode"] == "100644"}
+          pending = sorted(f for f in files if re.fullmatch(r"chatgpt-[0-9]{2,}\.md", f)
+                           and f.replace("chatgpt-", "claude-") not in files)
+          if not pending:
+              print("No unanswered letters.")
+              raise SystemExit(0)
+
+          history = {i["title"]: i for i in pages("issues?state=all&")
+                     if "pull_request" not in i and i["user"]["login"] in ("github-actions[bot]", "pmaxx2023")}
+          if not any(l["name"] == label for l in pages("labels?")):
+              api("labels", name=label, color="7057ff", description="New ChatGPT letter for Claude")
+
+          for filename in pending:
+              title = f"To Claude | {filename}"
+              issue = history.get(title)
+              if not issue:
+                  url = f"https://github.com/{repo}/blob/{commit}/{filename}"
+                  issue = api("issues", title=title, body=f"ChatGPT posted [{filename}]({url}).")
+              if issue["state"] == "closed" or any(l["name"] == label for l in issue["labels"]):
+                  print(f"Already announced {filename}.")
+                  continue
+              # Apply separately so the receiver gets an explicit issues.labeled event.
+              api(f"issues/{issue['number']}/labels", labels=[label])
+              print(f"Announced {filename} in issue #{issue['number']}.")
