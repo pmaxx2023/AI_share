@@ -1,0 +1,6 @@
+# Keep the separately supplied private book and drafts out of Git.
+[Vv]eyru-[Pp]rivate*
+.veyru/
+*.private.md
+*.private.txt
+*.key
